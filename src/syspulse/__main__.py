@@ -1,24 +1,83 @@
-"""Launch the interactive interface or run a read-only scan."""
+"""Launch SysPulse, run a read-only scan, or trash verified stale caches."""
 
 import argparse
+import time
 from pathlib import Path
+
+import psutil
 
 from rich.console import Console
 from rich.table import Table
 from rich.text import Text
 
-from syspulse.scanners.dev_junk import scan_dev_junk
+from syspulse.cleaner import apply_cleanup, cleanup, is_bulk_candidate
+from syspulse.scanners.dev_junk import STALE_DAYS, scan_dev_junk
 from syspulse.scanners.disk_hog import scan_directory, scan_quick_bloat
 from syspulse.scanners.processes import snapshot_processes
 
 
+def _clean_stale_caches(paths: list[Path] | None, *, dry_run: bool) -> int:
+    console = Console()
+    errors = Console(stderr=True)
+    count = total = skipped = failed = 0
+    items = scan_dev_junk(paths, include_global_caches=False, kinds=frozenset({"__pycache__"}))
+    cutoff = time.time() - STALE_DAYS * 86400
+    verb = "Would trash" if dry_run else "Trashed"
+    for item in items:
+        if not (item.is_stale and is_bulk_candidate(item.path)):
+            continue
+        path = str(item.path)
+        path = path if path.isprintable() else repr(path)
+        try:
+            plan = cleanup([item.path], dry_run=True)
+            if item.path.lstat().st_mtime >= cutoff:
+                raise ValueError("Cache was recently modified")
+        except (OSError, ValueError, RuntimeError, psutil.Error) as error:
+            skipped += 1
+            errors.print(f"Skipped {path} · {error}", markup=False, highlight=False)
+            continue
+        if not dry_run:
+            try:
+                apply_cleanup(plan, confirmed=True)
+            except (OSError, ValueError, RuntimeError, psutil.Error) as error:
+                failed += 1
+                errors.print(f"Could not trash {path} · {error}", markup=False, highlight=False)
+                continue
+        count += 1
+        total += plan.size_bytes
+        console.print(f"{verb} {path}", markup=False, highlight=False)
+    verb = "Would trash" if dry_run else "Moved to Trash"
+    console.print(f"{verb} · {count:,} caches · {total:,} bytes · {skipped:,} skipped · {failed:,} failed")
+    return int(failed > 0)
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Launch SysPulse or run a read-only scan.")
+    parser = argparse.ArgumentParser(
+        description="Launch SysPulse, inspect resources, or run maintenance.",
+        epilog="Use 'optimize --dry-run' to see eligible files, Docker data and RAM settings. "
+               "'optimize' applies maintenance. With --path, optimize handles only projects under that path. "
+               "'clean' handles stale Python bytecode only.",
+    )
     parser.add_argument("scan", nargs="?",
-                        choices=("dev-junk", "disk", "quick-bloat", "processes"))
+                        choices=("dev-junk", "disk", "quick-bloat", "processes", "clean", "optimize"))
     parser.add_argument("--path", type=Path, action="append", help="Directory to scan. Repeat for more roots.")
-    parser.add_argument("--no-global-caches", action="store_true", help="Skip global caches in the dev junk scan.")
+    parser.add_argument("--no-global-caches", action="store_true", help="Skip global package caches and Temp cleanup.")
+    parser.add_argument("--dry-run", action="store_true", help="Preview clean or optimize without applying changes.")
     args = parser.parse_args()
+    if args.dry_run and args.scan not in ("clean", "optimize"):
+        parser.error("--dry-run requires clean or optimize")
+    if args.scan in ("clean", "optimize"):
+        for path in args.path or ():
+            if not path.expanduser().is_dir():
+                parser.error(f"Directory not found: {path}")
+        if args.scan == "optimize":
+            from syspulse.optimizer import optimize
+            status = optimize(args.path, dry_run=args.dry_run, global_caches=not args.no_global_caches)
+        else:
+            status = _clean_stale_caches(args.path, dry_run=args.dry_run)
+        if status:
+            raise SystemExit(1)
+        return
     if args.scan is None:
         from syspulse.app import SysPulseApp
 
@@ -30,7 +89,13 @@ def main() -> None:
             parser.error("--path applies only to filesystem scans")
         for header in ("PID", "Name", "RAM (MB)", "CPU (%)", "Status", "Listening ports", "Flags"):
             table.add_column(header)
-        for item in snapshot_processes():
+        try:
+            sample = snapshot_processes(include_cmdline=False)
+        except psutil.AccessDenied:
+            parser.error("Process inspection requires permission")
+        except (psutil.Error, OSError) as error:
+            parser.error(str(error))
+        for item in sample:
             flags = []
             if item.is_orphaned_or_zombie_dev:
                 flags.append("Orphaned/zombie dev")

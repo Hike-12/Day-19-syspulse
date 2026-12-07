@@ -1,0 +1,115 @@
+import hashlib
+import os
+import subprocess
+import time
+from unittest.mock import Mock
+
+import pytest
+
+from syspulse import cache_cleanup as caches
+
+pytestmark = pytest.mark.skipif(os.name != "nt", reason="Uses the Windows cache layout and sharing rules")
+
+
+def _old(path, payload):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(payload)
+    old = time.time() - 30 * 86400
+    os.utime(path, (old, old))
+    return path
+
+
+@pytest.fixture
+def roots(tmp_path_factory, monkeypatch):
+    tmp_path = tmp_path_factory.mktemp("c")
+    mapping = {caches.PIP: tmp_path / "http-v2", caches.NPM: tmp_path / "sha512",
+               caches.TEMP: tmp_path / "Temp"}
+    monkeypatch.setattr(caches, "_roots", lambda: list(mapping.items()))
+    monkeypatch.setattr(caches, "_active_managers", set)
+    caches._busy_during_apply.cache_clear()
+    yield mapping
+    caches._busy_during_apply.cache_clear()
+
+
+def _npm(root, payload):
+    digest = hashlib.sha512(payload).hexdigest()
+    return _old(root / digest[:2] / digest[2:4] / digest[4:], payload)
+
+
+def _pip(root):
+    digest = hashlib.sha224(b"https://example.com/demo").hexdigest()
+    meta = _old(root.joinpath(*digest[:5], digest), b"cc=4,stored metadata")
+    return _old(meta.with_suffix(".body"), b"disposable download")
+
+
+def test_two_plans_then_evict_real_disposable_downloads(roots, monkeypatch):
+    npm = _npm(roots[caches.NPM], b"disposable npm cache content")
+    pip = _pip(roots[caches.PIP])
+    tmp = _old(roots[caches.TEMP] / "tmpb44e.tmp", b"disposable temporary file")
+    note = _old(roots[caches.TEMP] / "draft.tmp", b"keep")
+    unknown = _old(roots[caches.NPM] / "draft.txt", b"keep")
+    recent = _old(roots[caches.TEMP] / "tmpaaab.tmp", b"recent")
+    recent.touch()
+    trash = Mock()
+    monkeypatch.setattr(caches, "send2trash", trash)
+
+    preview, notes = caches.discover_caches()
+    actual, notes2 = caches.discover_caches()
+    assert not notes and not notes2
+    assert {target.path for target in preview} == {npm, pip, tmp}
+    assert preview == actual
+    assert all(target.path.exists() and target.size_bytes == target.path.stat().st_size for target in preview)
+    for target in actual:
+        caches.remove_cache(target)
+
+    trash.assert_called_once_with(str(tmp))
+    assert not npm.exists() and not pip.exists()
+    assert note.read_bytes() == unknown.read_bytes() == b"keep"
+    assert recent.exists()
+
+
+def test_new_manager_and_in_use_file_protected(roots, monkeypatch):
+    path = _npm(roots[caches.NPM], b"keep")
+    targets, _ = caches.discover_caches()
+    assert len(targets) == 1
+    with path.open("rb"):
+        assert not caches.discover_caches()[0]
+        with pytest.raises(OSError):
+            caches.remove_cache(targets[0])
+    monkeypatch.setattr(caches, "_active_managers", lambda: {caches.NPM})
+    caches._busy_during_apply.cache_clear()
+    with pytest.raises(ValueError, match="in use"):
+        caches.remove_cache(targets[0])
+    assert path.exists()
+
+
+def test_changed_and_git_tracked_files_are_protected(roots):
+    path = _pip(roots[caches.PIP])
+    target, = caches.discover_caches()[0]
+    path.write_bytes(b"changed")
+    with pytest.raises(ValueError):
+        caches.remove_cache(target)
+    npm = _npm(roots[caches.NPM], b"keep tracked package")
+    subprocess.run(["git", "init", "-q", str(roots[caches.NPM])], check=True)
+    subprocess.run(["git", "-C", str(roots[caches.NPM]), "add", "."], check=True)
+    old = time.time() - 30 * 86400
+    os.utime(npm, (old, old))
+    targets, notes = caches.discover_caches()
+    assert not targets and notes
+    assert npm.exists()
+
+
+def test_cache_roots_and_file_identity_are_bound_to_the_plan(roots, tmp_path):
+    npm = _npm(roots[caches.NPM], b"fixture")
+    target, = caches.discover_caches()[0]
+    saved = tmp_path / "saved.bin"
+    npm.rename(saved)
+    link = tmp_path / "personal.bin"
+    link.write_bytes(b"fixture")
+    os.link(link, npm)
+    old = time.time() - 30 * 86400
+    os.utime(npm, (old, old))
+    assert not caches.discover_caches()[0]
+    with pytest.raises(ValueError):
+        caches.remove_cache(target)
+    assert link.exists() and saved.exists()
