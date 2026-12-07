@@ -18,7 +18,8 @@ from syspulse.cleaner import CleanupResult, apply_cleanup, cleanup
 from syspulse.filesystem import excluded_dev_directory, is_reparse, scan_entries
 from syspulse.scanners.dev_junk import ARTIFACTS, STALE_DAYS, scan_dev_junk
 
-_KINDS = frozenset({"node_modules", "__pycache__", ".pytest_cache"})
+_KINDS = frozenset({"node_modules", "__pycache__", ".pytest_cache", ".venv", "venv",
+                    "build", "dist", ".next", "target"})
 _PACKAGE = r"(?:@[a-z0-9._-]+/)?[a-z0-9_-][a-z0-9._-]*"
 _PACKAGE_PATH = re.compile(rf"node_modules/{_PACKAGE}(?:/node_modules/{_PACKAGE})*")
 # Standard npm cmd-shim launchers for "#!/usr/bin/env node", with LF endings

@@ -113,3 +113,27 @@ def test_cache_roots_and_file_identity_are_bound_to_the_plan(roots, tmp_path):
     with pytest.raises(ValueError):
         caches.remove_cache(target)
     assert link.exists() and saved.exists()
+
+def test_browser_sweep_stays_inside_allowed_cache_folders(tmp_path, monkeypatch):
+    profile = tmp_path / "Google/Chrome/User Data/Default"
+    for name in ("Preferences", "Cookies", "Login Data", "Network/Cookies", "Bookmarks", "History",
+                 "Cache/Cookies", "Cache/Login Data", "Cache/Cache_Data/data_1", "Code Cache/js/index"):
+        _old(profile / name, b"fixture")
+    monkeypatch.setattr(caches, "_windows_roots",
+                        lambda extended: caches._sweep_roots(tmp_path, tmp_path, tmp_path, tmp_path, extended))
+    results, _ = caches.discover_sweep(True)
+    assert {p.relative_to(profile).as_posix() for r in results for p, _, _ in r.files} == {
+        "Cache/Cache_Data/data_1", "Code Cache/js/index",
+    }
+
+
+def test_sweep_skips_a_locked_file_and_evicts_its_sibling(tmp_path, monkeypatch):
+    root = caches.SweepRoot(tmp_path, caches.GPU)
+    locked = _old(tmp_path / "busy.bin", b"busy")
+    sibling = _old(tmp_path / "free.bin", b"free")
+    for path in (locked, sibling):
+        root.files.append((path, path.stat().st_size, path.stat().st_mtime_ns))
+    monkeypatch.setattr(caches, "_windows_roots", lambda extended: [root])
+    with locked.open("rb"):
+        assert caches.evict_sweep(root) == (4, 1)
+    assert locked.exists() and not sibling.exists()

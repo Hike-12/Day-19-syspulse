@@ -56,7 +56,7 @@ def test_disk_drill_down_and_quick_bloat(tmp_path):
     old_temp = temporary / "stale.tmp"
     for entry in (old_installer, old_temp):
         entry.write_bytes(b"old")
-        timestamp = time.time() - 15 * 86400
+        timestamp = time.time() - 31 * 86400
         os.utime(entry, (timestamp, timestamp))
     (downloads / "fresh.exe").touch()
     (temporary / "fresh.tmp").touch()
@@ -115,3 +115,21 @@ def test_overlapping_dev_roots_are_reported_once(tmp_path):
     artifact.mkdir(parents=True)
     results = scan_dev_junk([project, tmp_path, artifact, project], include_global_caches=False)
     assert [item.path for item in results] == [artifact]
+
+def test_download_review_preserves_a_copy_and_checks_content(tmp_path):
+    from syspulse.scanners.disk_hog import download_candidates, trash_download
+    import pytest
+
+    a = tmp_path / "a.zip"
+    b = tmp_path / "b.zip"
+    c = tmp_path / "c.exe"
+    for path, content in ((a, b"same"), (b, b"same"), (c, b"diff")):
+        path.write_bytes(content)
+        old = time.time() - 31 * 86400
+        os.utime(path, (old, old))
+    items = {item.path: item for item in download_candidates(tmp_path)}
+    assert set(items) == {b, c}
+    assert items[b].keeper == a and items[c].keeper is None
+    a.write_bytes(b"else")
+    with pytest.raises(ValueError, match="Retained copy changed"):
+        trash_download(items[b], tmp_path)

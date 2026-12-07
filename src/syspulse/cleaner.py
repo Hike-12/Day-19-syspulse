@@ -41,6 +41,10 @@ def is_bulk_candidate(path: Path) -> bool:
 
 def is_cleanup_candidate(path: Path) -> bool:
     """Cheap name filter. The cleanup worker checks provenance and contents."""
+    if path.name in {"build", "dist", ".next", "target"}:
+        return any(_regular_file(path.parent / name) for name in (
+            "build.gradle", "build.gradle.kts", "package.json", "Cargo.toml", "pom.xml", "pyproject.toml",
+        ))
     return path.name in {"__pycache__", ".pytest_cache", "node_modules", ".venv", "venv"}
 
 
@@ -134,6 +138,15 @@ def _check_version_control(paths: Iterable[Path]) -> None:
 
 
 def _check_cache_content(root: Path, child: Path, info: os.stat_result) -> None:
+    if root.name in {"build", "dist", ".next", "target"} and stat.S_ISREG(info.st_mode):
+        # Ambiguous output folders may also hold source files or personal archives.
+        signatures = {".class": b"\xca\xfe\xba\xbe", ".dex": b"dex\n", ".wasm": b"\x00asm"}
+        magic = signatures.get(child.suffix.lower())
+        if magic is None:
+            raise ValueError(f"Unverified build output: {child}")
+        with child.open("rb") as stream:
+            if stream.read(len(magic)) != magic:
+                raise ValueError(f"Unverified build output: {child}")
     if root.name == "node_modules":
         rel = child.relative_to(root).parts
         if len(rel) == 1:

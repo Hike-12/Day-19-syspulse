@@ -10,7 +10,7 @@ from pathlib import Path
 
 from syspulse.filesystem import inside_system, is_reparse, measure, never_cancelled, protected_roots, scan_entries
 
-INSTALLERS = frozenset({".iso", ".msi", ".msix", ".exe", ".dmg", ".pkg", ".deb", ".rpm", ".appimage"})
+INSTALLERS = frozenset({".iso", ".msi", ".msix", ".exe", ".zip", ".dmg", ".pkg", ".deb", ".rpm", ".appimage"})
 LOG_LIMIT = 50_000_000
 
 
@@ -108,7 +108,8 @@ def scan_quick_bloat(
                 if not (is_file and info.st_size > LOG_LIMIT and entry.name.lower().endswith(".log")):
                     continue
             elif kind == "installer":
-                if not (is_file and info.st_mtime < cutoff and os.path.splitext(entry.name)[1].lower() in INSTALLERS):
+                if not (is_file and info.st_mtime < time.time() - 30 * 86400
+                        and os.path.splitext(entry.name)[1].lower() in INSTALLERS):
                     continue
             elif not ((is_file or is_dir) and info.st_mtime < cutoff
                       and (os.name == "nt" or info.st_uid == os.getuid())):
@@ -118,3 +119,69 @@ def scan_quick_bloat(
             if item is not None:
                 candidates[path] = item
     return _rank(candidates.values())
+
+@dataclass(frozen=True)
+class DownloadCandidate:
+    path: Path
+    size: int
+    modified: int
+    keeper: Path | None = None
+
+
+def _digest(path):
+    import hashlib
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").digest()
+
+
+def download_candidates(directory, cancelled=never_cancelled):
+    """Hash only size collisions and retain one named copy of each duplicate."""
+    groups = {}
+    pending = [directory]
+    if directory.resolve() != directory:
+        return []
+    while pending and not cancelled():
+        for entry, info in scan_entries(pending.pop(), cancelled):
+            if is_reparse(info) or stat.S_ISLNK(info.st_mode):
+                continue
+            path = Path(entry.path)
+            if stat.S_ISDIR(info.st_mode):
+                pending.append(path)
+            elif stat.S_ISREG(info.st_mode) and info.st_size:
+                groups.setdefault(info.st_size, []).append(DownloadCandidate(path, info.st_size, info.st_mtime_ns))
+    results = []
+    cutoff = (time.time() - 30 * 86400) * 1e9
+    for group in groups.values():
+        keepers = {}
+        retained = set()
+        singles = []
+        for item in sorted(group, key=lambda item: str(item.path)):
+            if cancelled():
+                return []
+            if len(group) > 1:
+                try:
+                    digest = _digest(item.path)
+                except OSError:
+                    continue
+                if digest in keepers:
+                    retained.add(keepers[digest])
+                    results.append(DownloadCandidate(item.path, item.size, item.modified, keepers[digest]))
+                    continue
+                keepers[digest] = item.path
+            singles.append(item)
+        results.extend(item for item in singles if item.path not in retained and item.modified < cutoff
+                       and item.path.suffix.lower() in {".exe", ".msi", ".iso", ".zip"})
+    return results
+
+
+def trash_download(item, directory):
+    from send2trash import send2trash
+    for path in (item.path, item.keeper):
+        if path is not None and (not path.is_relative_to(directory) or path.resolve(strict=True) != path):
+            raise ValueError("Download location changed")
+    info = item.path.lstat()
+    if (info.st_size, info.st_mtime_ns) != (item.size, item.modified):
+        raise ValueError("Download changed")
+    if item.keeper and _digest(item.keeper) != _digest(item.path):
+        raise ValueError("Retained copy changed")
+    send2trash(str(item.path))

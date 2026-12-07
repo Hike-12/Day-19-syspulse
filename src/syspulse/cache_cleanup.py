@@ -1,12 +1,13 @@
 """Plan Windows maintenance against known tool layouts in local OS folders."""
 
 import hashlib
+import json
 import os
 import re
 import stat
 import time
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 
@@ -14,7 +15,7 @@ import psutil
 from send2trash import send2trash
 
 from syspulse.cleaner import _check_version_control
-from syspulse.filesystem import is_reparse, scan_entries
+from syspulse.filesystem import is_reparse, never_cancelled, scan_entries
 from syspulse.scanners.dev_junk import STALE_DAYS
 
 
@@ -59,12 +60,18 @@ def _roots() -> list[tuple[str, Path]]:
         windows = Path(win32api.GetWindowsDirectory())
     except (pywintypes.error, pywintypes.com_error) as error:
         raise OSError("Could not locate Windows application and temporary folders") from error
-    return [
+    roots = [
         (PIP, local / "pip" / "Cache" / "http-v2"),
         (NPM, local / "npm-cache" / "_cacache" / "content-v2" / "sha512"),
         (TEMP, local / "Temp"),
         (TEMP, windows / "Temp"),
     ]
+    configured = os.environ.get("TEMP")
+    if configured:
+        path = Path(configured)
+        if path.is_absolute() and path.name.casefold() in {"tmp", "temp"} and (TEMP, path) not in roots:
+            roots.append((TEMP, path))
+    return roots
 
 
 def _safe_root(root: Path) -> bool:
@@ -279,3 +286,191 @@ def remove_cache(target: CacheTarget) -> None:
         _require_inactive(target)
         handle = msvcrt.get_osfhandle(stream.fileno())
         win32file.SetFileInformationByHandle(handle, win32file.FileDispositionInfo, True)
+
+# Sweep roots are derived from Windows known folders. Only children of these
+# cache directories may be evicted; browser profile roots are never targets.
+PACKAGE = "Package & Android Caches"
+BROWSER = "Browser & VS Code Caches"
+SYSTEM = "Windows Temp & Dumps"
+GPU = "GPU Shader Caches"
+_PRIVATE = {"cookies", "login data", "bookmarks", "history", "network", ".git"}
+
+
+@dataclass
+class SweepRoot:
+    path: Path
+    category: str
+    owners: tuple[str, ...] = ()
+    pattern: str = "*"
+    files: list[tuple[Path, int, int]] = field(default_factory=list)
+
+    @property
+    def size_bytes(self) -> int:
+        return sum(size for _, size, _ in self.files)
+
+    def accepts(self, path: Path) -> bool:
+        if not path.is_relative_to(self.path):
+            return False
+        parts = path.relative_to(self.path).parts
+        if any(part.casefold() in _PRIVATE for part in parts) or not path.match(self.pattern):
+            return False
+        if self.path.parts[-2:] == ("huggingface", "hub"):
+            return (len(parts) == 3 and parts[1] == "blobs"
+                    and re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", parts[2]) is not None)
+        if self.path.parts[-2:] == ("hub", "checkpoints"):
+            return re.search(r"-[a-f0-9]{8,64}\.(pth|pt|bin)$", path.name) is not None
+        return True
+
+
+def _sweep_roots(local, roaming, home, windows, extended):
+    for directory, owners in (
+        (local / "pnpm/store", ("node", "pnpm")), (local / "Yarn/Cache", ("node", "yarn")),
+        (home / ".bun/install/cache", ("bun",)), (local / "uv/cache", ("uv", "python")),
+        (local / "pip/Cache/wheels", ("pip", "python")),
+        (home / ".gradle/caches", ("java", "javaw", "gradle")),
+        (home / ".android/build-cache", ("java", "studio64")),
+        (home / ".android/cache", ("java", "studio64")),
+        (home / ".cache/torch/hub/checkpoints", ("python",)),
+        (home / ".cache/huggingface/hub", ("python",)),
+        (home / ".cache/ms-playwright", ("node", "python", "chrome", "firefox")),
+        (local / "ms-playwright", ("node", "python", "chrome", "firefox")),
+    ):
+        yield SweepRoot(directory, PACKAGE, owners)
+    if not extended:
+        return
+    for vendor, owner in (("Google/Chrome", "chrome"), ("Microsoft/Edge", "msedge"),
+                          ("BraveSoftware/Brave-Browser", "brave")):
+        profiles = local / vendor / "User Data"
+        for entry, info in scan_entries(profiles, directories_only=True):
+            profile = Path(entry.path)
+            if is_reparse(info) or not (profile / "Preferences").is_file():
+                continue
+            for cache in ("Cache", "Code Cache", "GPUCache", "Service Worker/CacheStorage"):
+                yield SweepRoot(profile / cache, BROWSER, (owner,))
+    for app in ("Code", "discord"):
+        for cache in ("Cache", "CachedData", "CachedExtensions", "Code Cache", "GPUCache"):
+            yield SweepRoot(roaming / app / cache, BROWSER, (app.lower(),))
+    for cache in ("NVIDIA/DXCache", "NVIDIA/GLCache", "AMD/DxCache", "D3DSCache"):
+        yield SweepRoot(local / cache, GPU)
+    yield SweepRoot(local / "CrashDumps", SYSTEM, pattern="*.dmp")
+    yield SweepRoot(windows / "Minidump", SYSTEM, pattern="*.dmp")
+    yield SweepRoot(windows / "SoftwareDistribution/Download", SYSTEM, ("wuauserv", "bits", "dosvc"))
+
+
+def _windows_roots(extended):
+    import win32api
+    from win32com.shell import shell, shellcon
+
+    return _sweep_roots(Path(shell.SHGetFolderPath(0, shellcon.CSIDL_LOCAL_APPDATA, 0, 0)),
+                         Path(shell.SHGetFolderPath(0, shellcon.CSIDL_APPDATA, 0, 0)),
+                         Path.home(), Path(win32api.GetWindowsDirectory()), extended)
+
+
+def _playwright_versions(root: Path, cutoff: float) -> list[Path]:
+    """Keep installations registered by a live Playwright package."""
+    registered = set()
+    links = root / ".links"
+    if links.exists():
+        for entry, info in scan_entries(links, strict=True):
+            if is_reparse(info) or not stat.S_ISREG(info.st_mode) or info.st_size > 32768:
+                return []
+            package = Path(Path(entry.path).read_text(encoding="utf-8").strip())
+            if not package.is_absolute() or not package.is_dir():
+                continue
+            try:
+                manifest = json.loads((package / "browsers.json").read_text(encoding="utf-8"))
+                for browser in manifest["browsers"]:
+                    registered.add(str(browser["revision"]))
+                    registered.update(map(str, browser.get("revisionOverrides", {}).values()))
+            except (ValueError, KeyError, OSError, TypeError):
+                return []
+    versions = []
+    for entry, info in scan_entries(root):
+        match = re.fullmatch(r"(?:chromium|chromium_headless_shell|firefox|webkit|ffmpeg|winldd)-(\d+)", entry.name)
+        if (match and match[1] not in registered and stat.S_ISDIR(info.st_mode)
+                and not is_reparse(info) and info.st_mtime < cutoff):
+            versions.append(Path(entry.path))
+    return versions
+
+
+def discover_sweep(extended=False, cancelled=never_cancelled):
+    if os.name != "nt":
+        return [], []
+    from win32com.shell import shell
+    cutoff = time.time() - STALE_DAYS * 86400
+    results, notes = [], []
+    for root in _windows_roots(extended):
+        if cancelled():
+            break
+        try:
+            if not _safe_root(root.path):
+                continue
+        except PermissionError:
+            notes.append(f"Run as Admin to inspect {root.path} (size unknown).")
+            continue
+        except (OSError, RuntimeError):
+            continue
+        pending = _playwright_versions(root.path, cutoff) if root.path.name == "ms-playwright" else [root.path]
+        while pending and not cancelled():
+            folder = pending.pop()
+            try:
+                for entry, info in scan_entries(folder, cancelled, strict=True):
+                    path = Path(entry.path)
+                    if is_reparse(info) or entry.name.casefold() in _PRIVATE:
+                        continue
+                    if stat.S_ISDIR(info.st_mode):
+                        pending.append(path)
+                    elif (stat.S_ISREG(info.st_mode) and info.st_size
+                          and (root.path.name != "ms-playwright" or info.st_mtime < cutoff)
+                          and root.accepts(path)):
+                        root.files.append((path, info.st_size, info.st_mtime_ns))
+            except PermissionError:
+                notes.append(f"Run as Admin to inspect {folder} (size unknown).")
+            except OSError:
+                continue
+        if root.files:
+            results.append(root)
+            if root.category == SYSTEM and not shell.IsUserAnAdmin() and root.path.name != "CrashDumps":
+                notes.append(f"Run as Admin for up to +{root.size_bytes / 1e9:.3f} GB at {root.path}.")
+    return results, notes
+
+
+def evict_sweep(root):
+    """Return actual logical bytes evicted and files skipped."""
+    import msvcrt
+    import win32file
+
+    if not any((item.path, item.category, item.owners, item.pattern) ==
+               (root.path, root.category, root.owners, root.pattern) for item in _windows_roots(True)):
+        raise ValueError("Unrecognized cache root")
+    if not _safe_root(root.path):
+        return 0, len(root.files)
+    active = {(p.info["name"] or "").casefold().removesuffix(".exe") for p in psutil.process_iter(["name"])
+              if p.pid != os.getpid()}
+    if active.intersection(root.owners):
+        return 0, len(root.files)
+    if "wuauserv" in root.owners:
+        for service in root.owners:
+            if psutil.win_service_get(service).status() != "stopped":
+                return 0, len(root.files)
+    removed = skipped = 0
+    versions = (_playwright_versions(root.path, time.time() - STALE_DAYS * 86400)
+                if root.path.name == "ms-playwright" else None)
+    for path, size, modified in root.files:
+        try:
+            if (not root.accepts(path) or path.resolve(strict=True) != path
+                    or (versions is not None and not any(path.is_relative_to(v) for v in versions))):
+                skipped += 1
+                continue
+            with _exclusive_file(path, deleting=True) as stream:
+                info = os.fstat(stream.fileno())
+                if (not stat.S_ISREG(info.st_mode) or is_reparse(info) or info.st_nlink != 1
+                        or (info.st_size, info.st_mtime_ns) != (size, modified)):
+                    skipped += 1
+                    continue
+                win32file.SetFileInformationByHandle(msvcrt.get_osfhandle(stream.fileno()),
+                                                    win32file.FileDispositionInfo, True)
+            removed += size
+        except (OSError, ValueError):
+            skipped += 1
+    return removed, skipped
