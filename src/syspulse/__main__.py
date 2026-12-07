@@ -54,27 +54,32 @@ def _clean_stale_caches(paths: list[Path] | None, *, dry_run: bool) -> int:
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Launch SysPulse, inspect resources, or run maintenance.",
-        epilog="Use 'optimize --dry-run' to see eligible files, Docker data and RAM settings. "
-               "'optimize' applies maintenance. With --path, optimize handles only projects under that path. "
-               "'clean' handles stale Python bytecode only.",
+        epilog="'clean' removes eligible project artifacts, global caches, Temp files and Docker data. "
+               "'optimize' also handles Windows memory compression. Use --dry-run to preview or "
+               "--path to limit either command to the selected project directories.",
     )
     parser.add_argument("scan", nargs="?",
                         choices=("dev-junk", "disk", "quick-bloat", "processes", "clean", "optimize"))
     parser.add_argument("--path", type=Path, action="append", help="Directory to scan. Repeat for more roots.")
     parser.add_argument("--no-global-caches", action="store_true", help="Skip global package caches and Temp cleanup.")
     parser.add_argument("--dry-run", action="store_true", help="Preview clean or optimize without applying changes.")
+    parser.add_argument("--python-only", action="store_true", help="Limit clean to verified stale Python bytecode.")
     args = parser.parse_args()
+    if args.python_only and args.scan != "clean":
+        parser.error("--python-only requires clean")
     if args.dry_run and args.scan not in ("clean", "optimize"):
         parser.error("--dry-run requires clean or optimize")
     if args.scan in ("clean", "optimize"):
         for path in args.path or ():
             if not path.expanduser().is_dir():
                 parser.error(f"Directory not found: {path}")
-        if args.scan == "optimize":
-            from syspulse.optimizer import optimize
-            status = optimize(args.path, dry_run=args.dry_run, global_caches=not args.no_global_caches)
-        else:
+        if args.python_only:
             status = _clean_stale_caches(args.path, dry_run=args.dry_run)
+        else:
+            from syspulse.optimizer import optimize
+
+            status = optimize(args.path, dry_run=args.dry_run, global_caches=not args.no_global_caches,
+                              tune_memory=args.scan == "optimize")
         if status:
             raise SystemExit(1)
         return

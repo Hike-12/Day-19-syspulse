@@ -67,7 +67,10 @@ def _on_windows() -> bool:
     return os.name == "nt"
 
 
-def optimize(paths: list[Path] | None, *, dry_run: bool, global_caches: bool = True) -> int:
+def optimize(
+    paths: list[Path] | None, *, dry_run: bool, global_caches: bool = True,
+    tune_memory: bool = True,
+) -> int:
     console = Console()
     errors = Console(stderr=True)
     targets: list[Target] = []
@@ -90,7 +93,7 @@ def optimize(paths: list[Path] | None, *, dry_run: bool, global_caches: bool = T
                 notes.append(f"{name} scan failed · {error}")
     for note in dict.fromkeys(notes):
         console.print(Text(_literal(note)))
-    if paths is None:
+    if paths is None and tune_memory:
         try:
             console.print(Text(f"RAM available · {decimal(psutil.virtual_memory().available)}"))
         except _ERRORS:

@@ -67,6 +67,26 @@ def test_scoped_run_skips_global_maintenance(providers, tmp_path, monkeypatch):
         providers[name].assert_not_called()
 
 
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_clean_uses_deep_disk_cleanup_without_memory_changes(providers, monkeypatch, capsys, dry_run):
+    monkeypatch.setattr(optimizer, "_on_windows", lambda: True)
+    args = ["syspulse", "clean"]
+    if dry_run:
+        args.append("--dry-run")
+    monkeypatch.setattr(sys, "argv", args)
+
+    main()
+
+    for name in ("discover_dev", "discover_caches", "discover_docker"):
+        providers[name].assert_called_once()
+    for name in ("memory_policy", "configure_memory"):
+        providers[name].assert_not_called()
+    for name in ("remove_dev", "remove_cache", "remove_docker", "remove_docker_cache"):
+        assert providers[name].call_count == (0 if dry_run else 1)
+    output = capsys.readouterr().out
+    assert ("Dry run complete." if dry_run else "Completed 4 of 4") in output
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows memory policy")
 def test_memory_setting_already_enabled(monkeypatch):
     run = Mock(return_value=subprocess.CompletedProcess([], 0))

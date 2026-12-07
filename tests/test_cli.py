@@ -37,7 +37,7 @@ def test_automatic_cleanup_targets_only_verified_stale_caches(tmp_path, monkeypa
     os.utime(dist, (old, old))
     trash = Mock()
     monkeypatch.setattr(cleaner, "send2trash", trash)
-    args = ["syspulse", "clean", "--path", str(tmp_path)]
+    args = ["syspulse", "clean", "--python-only", "--path", str(tmp_path)]
     if dry_run:
         args.append("--dry-run")
     monkeypatch.setattr(sys, "argv", args)
@@ -60,7 +60,7 @@ def test_automatic_cleanup_reports_trash_failure(tmp_path, monkeypatch, capsys):
     cache = _cache(tmp_path / "valid", stale=True)
     trash = Mock(side_effect=PermissionError("Recycle Bin unavailable"))
     monkeypatch.setattr(cleaner, "send2trash", trash)
-    monkeypatch.setattr(sys, "argv", ["syspulse", "clean", "--path", str(tmp_path)])
+    monkeypatch.setattr(sys, "argv", ["syspulse", "clean", "--python-only", "--path", str(tmp_path)])
 
     with pytest.raises(SystemExit) as error:
         main()
