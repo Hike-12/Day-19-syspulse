@@ -1,0 +1,138 @@
+"""Process snapshots and guarded process controls."""
+
+import json
+import os
+import re
+from collections import defaultdict
+from dataclasses import dataclass
+from pathlib import Path, PureWindowsPath
+
+import psutil
+
+DEV_NAMES = frozenset({"python", "pythonw", "node", "uvicorn", "vite", "pytest", "esbuild"})
+PROTECTED_NAMES = frozenset({
+    "system", "system idle process", "registry", "init", "systemd", "launchd",
+    "explorer", "winlogon", "csrss", "lsass", "services", "svchost", "smss",
+    "dwm", "wininit", "taskhostw", "gnome-shell", "plasmashell",
+})
+
+
+def _name(value: str) -> str:
+    return PureWindowsPath(value).name.casefold().removesuffix(".exe")
+
+
+def _is_dev(name: str) -> bool:
+    name = _name(name)
+    return name in DEV_NAMES or re.fullmatch(r"pythonw?\d+(?:\.\d+)*", name) is not None
+
+
+@dataclass(frozen=True)
+class ProcessInfo:
+    pid: int
+    name: str
+    cmdline: tuple[str, ...]
+    rss_mb: float | None
+    cpu_pct: float | None
+    status: str
+    listening_ports: tuple[int, ...] | None
+    create_time: float
+    is_orphaned_or_zombie_dev: bool
+    is_memory_hog: bool
+
+
+def _listening_ports() -> dict[int, set[int]] | None:
+    listening: dict[int, set[int]] = defaultdict(set)
+    try:
+        connections = psutil.net_connections(kind="inet")
+    except (psutil.AccessDenied, OSError):
+        return None
+    for connection in connections:
+        if connection.pid is not None and connection.status == psutil.CONN_LISTEN and connection.laddr:
+            listening[connection.pid].add(connection.laddr.port)
+    return listening
+
+
+def _orphaned(process: psutil.Process, status: str) -> bool:
+    if status == psutil.STATUS_ZOMBIE:
+        return True
+    parent_pid = process.ppid()
+    if not psutil.pid_exists(parent_pid):
+        return True
+    if os.name == "posix":
+        return parent_pid == 1
+    parent = psutil.Process(parent_pid)
+    return parent.create_time() > process.create_time()
+
+
+def snapshot_processes() -> list[ProcessInfo]:
+    """Return one sample. Call periodically for meaningful nonblocking CPU readings."""
+    ports = _listening_ports()
+    results = []
+    for process in psutil.process_iter():
+        try:
+            with process.oneshot():
+                data = process.as_dict(["name", "cmdline", "memory_info", "status", "create_time"])
+                if data["name"] is None or data["create_time"] is None:
+                    continue
+                rss = data["memory_info"].rss if data["memory_info"] is not None else None
+                status = data["status"] or "unknown"
+                try:
+                    cpu_pct = process.cpu_percent(interval=None)
+                except psutil.AccessDenied:
+                    cpu_pct = None
+                try:
+                    orphaned = _is_dev(data["name"]) and _orphaned(process, status)
+                except psutil.AccessDenied:
+                    orphaned = False
+                results.append(ProcessInfo(
+                    process.pid, data["name"], tuple(data["cmdline"] or ()),
+                    rss / 1_000_000 if rss is not None else None, cpu_pct, status,
+                    tuple(sorted(ports.get(process.pid, ()))) if ports is not None else None,
+                    data["create_time"], orphaned, rss is not None and rss > 500_000_000,
+                ))
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+    return results
+
+
+def load_whitelist(path: Path | None = None) -> frozenset[str]:
+    """Read a JSON array of process names, or an object with a 'names' array."""
+    path = path if path is not None else Path.home() / ".config" / "syspulse" / "whitelist.json"
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return frozenset()
+    if isinstance(value, dict):
+        value = value.get("names")
+    if not isinstance(value, list) or any(not isinstance(entry, str) or not _name(entry) for entry in value):
+        raise ValueError("The process whitelist must contain an array of process names")
+    return frozenset(_name(entry) for entry in value)
+
+
+def _controlled_process(info: ProcessInfo, whitelist_path: Path | None) -> psutil.Process:
+    current = psutil.Process()
+    if info.pid <= 1 or info.pid == current.pid or any(info.pid == parent.pid for parent in current.parents()):
+        raise PermissionError(f"Protected process: PID {info.pid}")
+    process = psutil.Process(info.pid)
+    if process.create_time() != info.create_time:
+        raise psutil.NoSuchProcess(info.pid, msg="The PID now belongs to a different process")
+    if os.name == "posix":
+        owner = process.uids()
+        same_user = os.getuid() != 0 and owner.real == owner.effective == os.getuid()
+    else:
+        same_user = process.username().casefold() == current.username().casefold()
+    if not same_user or _name(process.name()) in PROTECTED_NAMES | load_whitelist(whitelist_path):
+        raise PermissionError(f"Protected process: PID {info.pid}")
+    return process
+
+
+def terminate(info: ProcessInfo, *, whitelist_path: Path | None = None) -> None:
+    _controlled_process(info, whitelist_path).terminate()
+
+
+def suspend(info: ProcessInfo, *, whitelist_path: Path | None = None) -> None:
+    _controlled_process(info, whitelist_path).suspend()
+
+
+def resume(info: ProcessInfo, *, whitelist_path: Path | None = None) -> None:
+    _controlled_process(info, whitelist_path).resume()

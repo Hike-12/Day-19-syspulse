@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "syspulse"
+version = "0.1.0"
+description = "Safe PC and developer environment inspection and cleanup"
+requires-python = ">=3.11"
+dependencies = ["textual", "rich", "psutil", "send2trash"]
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[project.scripts]
+syspulse = "syspulse.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
