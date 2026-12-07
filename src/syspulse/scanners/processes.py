@@ -5,6 +5,7 @@ import os
 import re
 import tempfile
 from collections import defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
 from threading import Lock
@@ -46,8 +47,8 @@ class ProcessInfo:
 def _listening_ports() -> dict[int, set[int]] | None:
     listening: dict[int, set[int]] = defaultdict(set)
     try:
-        connections = psutil.net_connections(kind="inet")
-    except (psutil.AccessDenied, OSError):
+        connections = psutil.net_connections(kind="tcp")
+    except (psutil.Error, OSError):
         return None
     for connection in connections:
         if connection.pid is not None and connection.status == psutil.CONN_LISTEN and connection.laddr:
@@ -55,43 +56,49 @@ def _listening_ports() -> dict[int, set[int]] | None:
     return listening
 
 
-def _orphaned(process: psutil.Process, status: str) -> bool:
+def _orphaned(process: psutil.Process, status: str, by_pid: dict[int, psutil.Process]) -> bool:
     if status == psutil.STATUS_ZOMBIE:
         return True
     parent_pid = process.ppid()
-    if not psutil.pid_exists(parent_pid):
+    parent = by_pid.get(parent_pid)
+    if parent is None:
         return True
     if os.name == "posix":
         return parent_pid == 1
-    parent = psutil.Process(parent_pid)
     return parent.create_time() > process.create_time()
 
 
-def snapshot_processes() -> list[ProcessInfo]:
-    """Return one sample. Call periodically for meaningful nonblocking CPU readings."""
+def snapshot_processes(*, include_cmdline: bool = True, cancelled: Callable[[], bool] | None = None) -> list[ProcessInfo]:
+    """Sample processes. Displays can skip collecting command-line arguments."""
     ports = _listening_ports()
     results = []
+    fields = ["memory_info", "status", "cpu_percent"]
+    if include_cmdline:
+        fields.append("cmdline")
+    by_pid = {}
     for process in psutil.process_iter():
+        if cancelled is not None and cancelled():
+            return []
+        by_pid[process.pid] = process
+    for process in by_pid.values():
+        if cancelled is not None and cancelled():
+            return []
         try:
             with process.oneshot():
-                data = process.as_dict(["name", "cmdline", "memory_info", "status", "create_time"])
-                if data["name"] is None or data["create_time"] is None:
-                    continue
+                name = process.name()
+                created = process.create_time()
+                data = process.as_dict(fields)
                 rss = data["memory_info"].rss if data["memory_info"] is not None else None
                 status = data["status"] or "unknown"
                 try:
-                    cpu_pct = process.cpu_percent(interval=None)
-                except (psutil.AccessDenied, psutil.ZombieProcess):
-                    cpu_pct = None
-                try:
-                    orphaned = _is_dev(data["name"]) and _orphaned(process, status)
+                    orphaned = _is_dev(name) and _orphaned(process, status, by_pid)
                 except psutil.AccessDenied:
                     orphaned = False
                 results.append(ProcessInfo(
-                    process.pid, data["name"], tuple(data["cmdline"] or ()),
-                    rss / 1_000_000 if rss is not None else None, cpu_pct, status,
+                    process.pid, name, tuple(data.get("cmdline") or ()),
+                    rss / 1_000_000 if rss is not None else None, data["cpu_percent"], status,
                     tuple(sorted(ports.get(process.pid, ()))) if ports is not None else None,
-                    data["create_time"], orphaned, rss is not None and rss > 500_000_000,
+                    created, orphaned, rss is not None and rss > 500_000_000,
                 ))
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             continue
@@ -160,8 +167,14 @@ def terminate(info: ProcessInfo, *, whitelist_path: Path | None = None) -> None:
 
 
 def suspend(info: ProcessInfo, *, whitelist_path: Path | None = None) -> None:
-    _controlled_process(info, whitelist_path).suspend()
+    process = _controlled_process(info, whitelist_path)
+    if process.status() == psutil.STATUS_STOPPED:
+        raise ValueError(f"PID {info.pid} is already stopped")
+    process.suspend()
 
 
 def resume(info: ProcessInfo, *, whitelist_path: Path | None = None) -> None:
-    _controlled_process(info, whitelist_path).resume()
+    process = _controlled_process(info, whitelist_path)
+    if process.status() != psutil.STATUS_STOPPED:
+        raise ValueError(f"PID {info.pid} is no longer stopped")
+    process.resume()

@@ -10,7 +10,7 @@ Screen {
     color: $ink;
 }
 
-#status-strip, #keybar {
+#status-strip, #selection-summary, #keybar {
     height: 1;
     padding: 0 1;
     text-wrap: nowrap;
@@ -133,6 +133,12 @@ ModalScreen {
 .dialog-body {
     margin: 1 0;
     color: $muted;
+}
+
+#confirm-targets {
+    height: auto;
+    max-height: 8;
+    margin-bottom: 1;
 }
 
 .dialog.preview {
