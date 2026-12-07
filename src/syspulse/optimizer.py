@@ -2,6 +2,7 @@
 
 import os
 import subprocess
+import sys
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -10,6 +11,9 @@ import psutil
 from rich.console import Console
 from rich.filesize import decimal
 from rich.text import Text
+from rich.table import Table
+from syspulse.cache_cleanup import PACKAGE, BROWSER, SYSTEM, GPU, discover_sweep, evict_sweep
+from syspulse.scanners.disk_hog import download_candidates, trash_download
 
 from syspulse.cache_cleanup import CacheTarget, discover_caches, remove_cache
 from syspulse.dev_cleanup import DevTarget, discover_dev, remove_dev
@@ -69,20 +73,25 @@ def _on_windows() -> bool:
 
 def optimize(
     paths: list[Path] | None, *, dry_run: bool, global_caches: bool = True,
-    tune_memory: bool = True,
+    tune_memory: bool = True, extended: bool = False, empty_trash: bool = False,
+    confirmed: bool = False, overview: bool = False,
 ) -> int:
     console = Console()
     errors = Console(stderr=True)
     targets: list[Target] = []
     notes: list[str] = []
     failures = 0
+    roots, downloads = [], []
+    directory = Path.home() / "Downloads"
     console.print("Scanning for eligible cleanup targets…")
-    with ThreadPoolExecutor(max_workers=3) as pool:
+    with ThreadPoolExecutor(max_workers=5) as pool:
         scans = {"Projects": pool.submit(discover_dev, paths)}
         if paths is None and global_caches:
             scans["Caches and Temp"] = pool.submit(discover_caches)
         if paths is None:
             scans["Docker"] = pool.submit(discover_docker)
+        sweep = pool.submit(discover_sweep, extended) if paths is None and global_caches else None
+        review = pool.submit(download_candidates, directory) if paths is None else None
         for name, future in scans.items():
             try:
                 items, messages = future.result()
@@ -91,8 +100,62 @@ def optimize(
             except _ERRORS as error:
                 failures += 1
                 notes.append(f"{name} scan failed · {error}")
+        if sweep:
+            try:
+                roots, messages = sweep.result()
+                notes.extend(messages)
+            except _ERRORS as error:
+                failures += 1
+                notes.append(f"Cache inspection incomplete · {error}")
+        if review:
+            try:
+                downloads = review.result()
+            except _ERRORS as error:
+                failures += 1
+                notes.append(f"Downloads inspection incomplete · {error}")
+    totals = Counter(dict.fromkeys(("Dev Artifacts", PACKAGE, BROWSER, SYSTEM, GPU, "Docker", "Duplicates",
+                                    "Old installers / archives"), 0))
+    for item in targets:
+        category = ("Docker" if isinstance(item, DockerTarget) else "Dev Artifacts" if isinstance(item, DevTarget)
+                    else SYSTEM if item.kind == "Temporary files" else PACKAGE)
+        totals[category] += item.size_bytes or 0
+    for root in roots:
+        totals[root.category] += root.size_bytes
+    for item in downloads:
+        totals["Duplicates" if item.keeper else "Old installers / archives"] += item.size
+    bin_count = 0
+    if empty_trash and os.name == "nt":
+        from win32com.shell import shell
+        try:
+            totals["Recycle Bin"], bin_count = shell.SHQueryRecycleBin(None)
+        except OSError as error:
+            failures += 1
+            notes.append(f"Recycle Bin inspection failed · {error}")
+    table = Table()
+    table.add_column("Category")
+    table.add_column("GB", justify="right")
+    table.add_column("Logical bytes", justify="right")
+    for category, size in totals.items():
+        table.add_row(category, f"{size / 1e9:.3f}", f"{size:,}")
+    table.add_row("Total including review items", f"{sum(totals.values()) / 1e9:.3f}", f"{sum(totals.values()):,}")
+    console.print(table)
+    for root in roots:
+        console.print(Text(f"{root.path} · {len(root.files)} files · {decimal(root.size_bytes)}"))
+    if targets and overview:
+        unknown = sum(item.size_bytes is None for item in targets)
+        if unknown:
+            console.print(f"{unknown} targets with unknown size excluded from byte totals.")
+    for item in downloads:
+        reason = f"duplicate, keeping {item.keeper}" if item.keeper else "old installer / archive"
+        console.print(Text(f"Review · {_literal(item.path)} · {_literal(reason)} · {decimal(item.size)}"))
+    if empty_trash:
+        console.print("Requested: permanently empty the current user's Recycle Bin.")
     for note in dict.fromkeys(notes):
         console.print(Text(_literal(note)))
+    if not dry_run and (roots or empty_trash or extended) and not confirmed:
+        if not sys.stdin.isatty() or input("Apply this cache cleanup? [y/N] ").strip().lower() != "y":
+            console.print("Cleanup cancelled. Use --yes to confirm.")
+            return 1
     if paths is None and tune_memory:
         try:
             console.print(Text(f"RAM available · {decimal(psutil.virtual_memory().available)}"))
@@ -110,15 +173,46 @@ def optimize(
         else:
             console.print("RAM · Managed by the operating system.")
     if dry_run:
-        _describe(targets, console, preview=True)
+        if not overview:
+            _describe(targets, console, preview=True)
         console.print("Dry run complete.")
         return int(failures > 0)
 
     completed: list[Target] = []
+    swept_bytes = swept_skipped = 0
+    for root in roots:
+        try:
+            removed, skipped = evict_sweep(root)
+            swept_bytes += removed
+            swept_skipped += skipped
+            console.print(Text(f"{root.path} · {decimal(removed)} deleted · {skipped} skipped"))
+        except _ERRORS as error:
+            failures += 1
+            errors.print(Text(f"Skipped {root.path} · {error}"))
+    # Empty existing trash before sending any newly approved Downloads there.
+    if empty_trash and bin_count:
+        import ctypes
+        result = ctypes.windll.shell32.SHEmptyRecycleBinW(None, None, 7)
+        if result < 0:
+            errors.print(f"Recycle Bin status: 0x{result & 0xffffffff:08x}")
+            failures += 1
+    if downloads and not sys.stdin.isatty():
+        console.print("Downloads skipped. Individual approval requires an interactive terminal.")
+    for item in downloads:
+        if sys.stdin.isatty() and input(f"Move {_literal(item.path)} to Trash? [y/N] ").strip().lower() == "y":
+            try:
+                trash_download(item, directory)
+            except _ERRORS as error:
+                failures += 1
+                errors.print(Text(str(error)))
     build_cache = []
     for target in targets:
         try:
             if isinstance(target, DevTarget):
+                if target.kind in {".venv", "venv"} and (
+                    not sys.stdin.isatty() or input(f"Trash inactive environment {_literal(target.path)}? [y/N] ").strip().lower() != "y"
+                ):
+                    continue
                 remove_dev(target)
             elif isinstance(target, CacheTarget):
                 remove_cache(target)
@@ -143,5 +237,8 @@ def optimize(
             errors.print(Text(f"Docker build cache · {_literal(error)}"))
     console.print(Text(f"Completed {len(completed):,} of {len(targets):,} cleanup operations · "
                        f"{failures:,} errors"))
-    _describe(completed, console, preview=False)
+    if roots:
+        console.print(f"Swept cache files · {swept_bytes:,} bytes deleted · {swept_skipped:,} files skipped")
+    if completed or not roots:
+        _describe(completed, console, preview=False)
     return int(failures > 0)

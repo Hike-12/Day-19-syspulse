@@ -16,6 +16,8 @@ def _target(cls, kind, label, size, recoverable):
 
 @pytest.fixture
 def providers(monkeypatch):
+    monkeypatch.setattr(optimizer, "discover_sweep", lambda extended: ([], []))
+    monkeypatch.setattr(optimizer, "download_candidates", lambda directory: [])
     dev = _target(optimizer.DevTarget, "node_modules", "project/node_modules", 2000, True)
     cache = _target(optimizer.CacheTarget, "pip", "pip-cache-file", 300, False)
     docker = _target(optimizer.DockerTarget, "Docker container", "inactive-container", None, False)
@@ -85,6 +87,21 @@ def test_clean_uses_deep_disk_cleanup_without_memory_changes(providers, monkeypa
         assert providers[name].call_count == (0 if dry_run else 1)
     output = capsys.readouterr().out
     assert ("Dry run complete." if dry_run else "Completed 4 of 4") in output
+
+
+def test_scan_and_all_preview_use_same_roots_and_never_delete(providers, monkeypatch, capsys):
+    discover = Mock(return_value=([], []))
+    remove = Mock()
+    monkeypatch.setattr(optimizer, "discover_sweep", discover)
+    monkeypatch.setattr(optimizer, "evict_sweep", remove)
+    for argv in (["scan"], ["clean", "--all", "--yes", "--dry-run"]):
+        monkeypatch.setattr(sys, "argv", ["syspulse", *argv])
+        main()
+        output = capsys.readouterr().out
+        assert "Browser & VS Code Caches" in output and "Duplicates" in output
+        discover.assert_called_with(True)
+    remove.assert_not_called()
+    providers["remove_cache"].assert_not_called()
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows memory policy")

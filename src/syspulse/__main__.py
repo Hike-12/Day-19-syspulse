@@ -59,7 +59,10 @@ def main() -> None:
                "--path to limit either command to the selected project directories.",
     )
     parser.add_argument("scan", nargs="?",
-                        choices=("dev-junk", "disk", "quick-bloat", "processes", "clean", "optimize"))
+                        choices=("scan", "dev-junk", "disk", "quick-bloat", "processes", "clean", "optimize"))
+    parser.add_argument("--bazooka", "--all", action="store_true", help="Include browser, GPU and Windows system caches.")
+    parser.add_argument("--empty-trash", action="store_true", help="Permanently empty the existing Windows Recycle Bin.")
+    parser.add_argument("--yes", action="store_true", help="Confirm cache cleanup. Downloads require separate approval.")
     parser.add_argument("--path", type=Path, action="append", help="Directory to scan. Repeat for more roots.")
     parser.add_argument("--no-global-caches", action="store_true", help="Skip global package caches and Temp cleanup.")
     parser.add_argument("--dry-run", action="store_true", help="Preview clean or optimize without applying changes.")
@@ -67,9 +70,13 @@ def main() -> None:
     args = parser.parse_args()
     if args.python_only and args.scan != "clean":
         parser.error("--python-only requires clean")
-    if args.dry_run and args.scan not in ("clean", "optimize"):
+    if (args.bazooka or args.empty_trash or args.yes) and args.scan not in ("scan", "clean", "optimize"):
+        parser.error("Sweep options require scan, clean or optimize")
+    if args.empty_trash and (args.path or args.python_only):
+        parser.error("--empty-trash requires a global sweep")
+    if args.dry_run and args.scan not in ("scan", "clean", "optimize"):
         parser.error("--dry-run requires clean or optimize")
-    if args.scan in ("clean", "optimize"):
+    if args.scan in ("scan", "clean", "optimize"):
         for path in args.path or ():
             if not path.expanduser().is_dir():
                 parser.error(f"Directory not found: {path}")
@@ -78,8 +85,10 @@ def main() -> None:
         else:
             from syspulse.optimizer import optimize
 
-            status = optimize(args.path, dry_run=args.dry_run, global_caches=not args.no_global_caches,
-                              tune_memory=args.scan == "optimize")
+            status = optimize(args.path, dry_run=args.dry_run or args.scan == "scan",
+                              global_caches=not args.no_global_caches, tune_memory=args.scan == "optimize",
+                              extended=args.bazooka or args.scan == "scan", empty_trash=args.empty_trash,
+                              confirmed=args.yes, overview=args.scan == "scan")
         if status:
             raise SystemExit(1)
         return

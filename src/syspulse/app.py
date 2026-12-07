@@ -274,7 +274,8 @@ class SysPulseApp(App[None]):
         return _fit(display, self.size.width - 50)
 
     def _disk_name(self, item: DiskItem) -> Text:
-        name = str(item.path) if self.quick_bloat else item.name + (os.sep if item.kind == "directory" else "")
+        name = (f"{item.kind} · {item.path}" if self.quick_bloat
+                else item.name + (os.sep if item.kind == "directory" else ""))
         return _fit(name, self.size.width - 42)
 
     def on_resize(self) -> None:
@@ -425,6 +426,18 @@ class SysPulseApp(App[None]):
 
             items = (scan_quick_bloat(logs_under=self.paths, cancelled=cancelled) if quick
                      else scan_directory(path, cancelled=cancelled))
+            if quick and self.paths is None and not cancelled():
+                from syspulse.cache_cleanup import discover_sweep
+                from syspulse.scanners.disk_hog import download_candidates
+
+                roots, _ = discover_sweep(True, cancelled)
+                items.extend(DiskItem(root.path.name, root.path, root.category, root.size_bytes) for root in roots)
+                existing = {item.path for item in items}
+                for candidate in download_candidates(Path.home() / "Downloads", cancelled):
+                    if candidate.path not in existing:
+                        kind = "Duplicate" if candidate.keeper else "Old installer / archive"
+                        items.append(DiskItem(candidate.path.name, candidate.path, kind, candidate.size))
+                items.sort(key=lambda item: -item.size_bytes)
         except (OSError, ValueError, RuntimeError) as error:
             if not worker.is_cancelled:
                 self.call_from_thread(lambda message=str(error): None if worker.is_cancelled
