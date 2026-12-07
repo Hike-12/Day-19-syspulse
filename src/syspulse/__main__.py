@@ -1,4 +1,4 @@
-"""Read-only command-line entry point for the backend scanners."""
+"""Launch the interactive interface or run a read-only scan."""
 
 import argparse
 from pathlib import Path
@@ -13,12 +13,17 @@ from syspulse.scanners.processes import snapshot_processes
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Inspect developer artifacts, disk usage and processes.")
-    parser.add_argument("scan", nargs="?", default="dev-junk",
+    parser = argparse.ArgumentParser(description="Launch SysPulse or run a read-only scan.")
+    parser.add_argument("scan", nargs="?",
                         choices=("dev-junk", "disk", "quick-bloat", "processes"))
     parser.add_argument("--path", type=Path, action="append", help="Directory to scan. Repeat for more roots.")
     parser.add_argument("--no-global-caches", action="store_true", help="Skip global caches in the dev junk scan.")
     args = parser.parse_args()
+    if args.scan is None:
+        from syspulse.app import SysPulseApp
+
+        SysPulseApp(args.path, include_global_caches=not args.no_global_caches).run()
+        return
     table = Table()
     if args.scan == "processes":
         if args.path:

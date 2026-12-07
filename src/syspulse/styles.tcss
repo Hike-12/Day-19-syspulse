@@ -1,0 +1,145 @@
+$slate: #0d1117;
+$line: #30363d;
+$muted: #8b949e;
+$ink: #e6edf3;
+$cyan: #38bdf8;
+$red: #f85149;
+
+Screen {
+    background: $slate;
+    color: $ink;
+}
+
+#status-strip, #keybar {
+    height: 1;
+    padding: 0 1;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+}
+
+#status-strip, #keybar, DataTable > .datatable--header {
+    background: $slate;
+    color: $muted;
+}
+
+#brand {
+    width: 10;
+    color: $cyan;
+    text-style: bold;
+}
+
+#system-status {
+    width: 1fr;
+    text-align: right;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+}
+
+#tabs {
+    height: 1fr;
+}
+
+ContentTabs {
+    padding: 0 1;
+}
+
+Tab {
+    color: $muted;
+}
+
+Tab.-active, Tab:hover {
+    color: $cyan;
+    background: $slate;
+}
+
+Underline > .underline--bar {
+    color: $line;
+    background: $cyan;
+}
+
+TabPane {
+    padding: 0 1;
+}
+
+.pane-status {
+    height: 1;
+    color: $muted;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+}
+
+#dev-status {
+    width: 1fr;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+}
+
+#dev-spinner {
+    width: 6;
+    height: 1;
+    background: $slate;
+    color: $cyan;
+}
+
+DataTable {
+    height: 1fr;
+    background: $slate;
+    color: $ink;
+    border-top: solid $line;
+    border-bottom: solid $line;
+    scrollbar-color: $line;
+    scrollbar-color-hover: $muted;
+    scrollbar-background: $slate;
+}
+
+DataTable > .datatable--cursor {
+    background: $line;
+    color: $ink;
+}
+
+DataTable:focus > .datatable--cursor {
+    color: $cyan;
+}
+
+DataTable > .datatable--hover {
+    background: $line;
+    color: $ink;
+}
+
+ModalScreen {
+    align: center middle;
+    background: $slate 80%;
+}
+
+.dialog {
+    width: 72;
+    max-width: 95%;
+    height: auto;
+    padding: 1 2;
+    background: $slate;
+    color: $ink;
+    border: solid $line;
+}
+
+.dialog-title {
+    color: $cyan;
+    text-style: bold;
+}
+
+.dialog-title.danger {
+    color: $red;
+}
+
+.dialog-body {
+    margin: 1 0;
+    color: $muted;
+}
+
+.dialog.preview {
+    height: 70%;
+}
+
+#preview-items {
+    height: 1fr;
+    margin-bottom: 1;
+}

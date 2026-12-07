@@ -3,9 +3,11 @@
 import json
 import os
 import re
+import tempfile
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
+from threading import Lock
 
 import psutil
 
@@ -15,6 +17,7 @@ PROTECTED_NAMES = frozenset({
     "explorer", "winlogon", "csrss", "lsass", "services", "svchost", "smss",
     "dwm", "wininit", "taskhostw", "gnome-shell", "plasmashell",
 })
+_WHITELIST_LOCK = Lock()
 
 
 def _name(value: str) -> str:
@@ -95,9 +98,13 @@ def snapshot_processes() -> list[ProcessInfo]:
     return results
 
 
+def whitelist_file() -> Path:
+    return Path.home() / ".config" / "syspulse" / "whitelist.json"
+
+
 def load_whitelist(path: Path | None = None) -> frozenset[str]:
     """Read a JSON array of process names, or an object with a 'names' array."""
-    path = path if path is not None else Path.home() / ".config" / "syspulse" / "whitelist.json"
+    path = path if path is not None else whitelist_file()
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -107,6 +114,28 @@ def load_whitelist(path: Path | None = None) -> frozenset[str]:
     if not isinstance(value, list) or any(not isinstance(entry, str) or not _name(entry) for entry in value):
         raise ValueError("The process whitelist must contain an array of process names")
     return frozenset(_name(entry) for entry in value)
+
+
+def add_to_whitelist(name: str, path: Path | None = None) -> None:
+    """Protect a process name across sessions, preserving existing entries."""
+    path = path if path is not None else whitelist_file()
+    name = _name(name)
+    if not name:
+        raise ValueError("A process name is required")
+    with _WHITELIST_LOCK:
+        names = load_whitelist(path)
+        if name in names:
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                         prefix=".whitelist-", delete=False) as file:
+            temporary_path = Path(file.name)
+        try:
+            temporary_path.write_text(json.dumps({"names": sorted(names | {name})}, indent=2) + "\n",
+                                      encoding="utf-8")
+            temporary_path.replace(path)
+        finally:
+            temporary_path.unlink(missing_ok=True)
 
 
 def _controlled_process(info: ProcessInfo, whitelist_path: Path | None) -> psutil.Process:
