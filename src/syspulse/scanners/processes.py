@@ -78,7 +78,7 @@ def snapshot_processes() -> list[ProcessInfo]:
                 status = data["status"] or "unknown"
                 try:
                     cpu_pct = process.cpu_percent(interval=None)
-                except psutil.AccessDenied:
+                except (psutil.AccessDenied, psutil.ZombieProcess):
                     cpu_pct = None
                 try:
                     orphaned = _is_dev(data["name"]) and _orphaned(process, status)

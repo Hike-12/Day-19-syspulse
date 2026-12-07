@@ -2,7 +2,6 @@
 
 import os
 import stat
-import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -49,8 +48,11 @@ def scan_directory(path: Path, *, workers: int = 8) -> list[DiskItem]:
     with os.scandir(path) as entries:
         children = [(Path(entry.path), "directory" if entry.is_dir(follow_symlinks=False) else "file")
                     for entry in entries]
+    if not children:
+        return []
+    paths, kinds = zip(*children)
     with ThreadPoolExecutor(max_workers=workers) as executor:
-        return _rank(executor.map(_item, *(zip(*children) if children else ([], []))))
+        return _rank(executor.map(_item, paths, kinds))
 
 
 def scan_quick_bloat(
@@ -59,7 +61,13 @@ def scan_quick_bloat(
 ) -> list[DiskItem]:
     """Find old temp entries and installers, and logs over 50 MB."""
     downloads = (downloads if downloads is not None else Path.home() / "Downloads").expanduser().resolve()
-    temp_dir = (temp_dir if temp_dir is not None else Path(tempfile.gettempdir())).expanduser().resolve()
+    if temp_dir is None:
+        if os.name == "nt":
+            local = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
+            temp_dir = local / "Temp"
+        else:
+            temp_dir = Path("/tmp")
+    temp_dir = temp_dir.expanduser().resolve()
     cutoff = time.time() - 14 * 86400
     candidates: dict[Path, str] = {}
     seen: set[tuple[Path, str]] = set()

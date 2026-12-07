@@ -45,7 +45,7 @@ def is_reparse(info: os.stat_result) -> bool:
 def measure(path: Path, *, cleanup: bool = False) -> int:
     """Count logical bytes in regular files, without following links or mounts."""
     root = path.lstat()
-    if stat.S_ISREG(root.st_mode):
+    if stat.S_ISREG(root.st_mode) and not is_reparse(root):
         return root.st_size
     if not stat.S_ISDIR(root.st_mode) or is_reparse(root):
         raise ValueError(f"Unsupported file type: {path}")
@@ -57,7 +57,8 @@ def measure(path: Path, *, cleanup: bool = False) -> int:
                 info = entry.stat(follow_symlinks=False)
                 if stat.S_ISLNK(info.st_mode):
                     continue
-                if is_reparse(info) or info.st_dev != root.st_dev:
+                # Windows DirEntry.stat() reports zero for st_dev.
+                if is_reparse(info) or (os.name != "nt" and info.st_dev != root.st_dev):
                     if cleanup:
                         raise ValueError(f"Cleanup target crosses a filesystem boundary: {entry.path}")
                     continue

@@ -17,6 +17,7 @@ def main() -> None:
     parser.add_argument("scan", nargs="?", default="dev-junk",
                         choices=("dev-junk", "disk", "quick-bloat", "processes"))
     parser.add_argument("--path", type=Path, action="append", help="Directory to scan. Repeat for more roots.")
+    parser.add_argument("--no-global-caches", action="store_true", help="Skip global caches in the dev junk scan.")
     args = parser.parse_args()
     table = Table()
     if args.scan == "processes":
@@ -41,7 +42,7 @@ def main() -> None:
             table.add_column(header)
         try:
             if args.scan == "dev-junk":
-                items = scan_dev_junk(args.path)
+                items = scan_dev_junk(args.path, include_global_caches=not args.no_global_caches)
             elif args.scan == "quick-bloat":
                 items = scan_quick_bloat(logs_under=args.path)
             else:
