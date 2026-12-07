@@ -10,11 +10,11 @@ from textual import work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
-from textual.screen import ModalScreen
+from textual.screen import ModalScreen, Screen
 from textual.widgets import DataTable, LoadingIndicator, Static, TabbedContent, TabPane
 from textual.worker import get_current_worker
 
-from syspulse.cleaner import CleanupResult, cleanup
+from syspulse.cleaner import CleanupResult, apply_cleanup, cleanup
 from syspulse.scanners import processes
 from syspulse.scanners.dev_junk import DevJunk, scan_dev_junk
 from syspulse.scanners.disk_hog import DiskItem, scan_directory, scan_quick_bloat
@@ -128,7 +128,9 @@ class SysPulseApp(App[None]):
         self.paths = paths
         self.include_global_caches = include_global_caches
         self.whitelist_path = whitelist_path
-        self.disk_path = (paths[0].expanduser() if paths else Path.cwd()).absolute()
+        self.disk_root = (paths[0].expanduser() if paths else Path.cwd()).absolute()
+        self.disk_path = self.disk_root
+        self.disk_started = False
         self.quick_bloat = False
         self.dev_items: dict[str, DevJunk] = {}
         self.selection: set[str] = set()
@@ -138,7 +140,7 @@ class SysPulseApp(App[None]):
         self.sampling = False
         self.cleaning = False
         self.process_action_running = False
-        self.dashboard = None
+        self.dashboard: Screen
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="status-strip"):
@@ -195,7 +197,7 @@ class SysPulseApp(App[None]):
         if tab not in TABS:
             return
         self._activate(tab)
-        if tab == "disk":
+        if tab == "disk" and not self.disk_started:
             self._start_disk_scan()
         elif tab == "ram":
             self._poll()
@@ -227,8 +229,8 @@ class SysPulseApp(App[None]):
         self.dev_items = {str(item.path): item for item in items}
         self.selection.intersection_update(self.dev_items)
         for key, item in self.dev_items.items():
-            display = os.path.relpath(item.path, self.disk_path.parent) if (
-                self.paths and item.path.is_relative_to(self.disk_path)
+            display = os.path.relpath(item.path, self.disk_root.parent) if (
+                self.paths and item.path.is_relative_to(self.disk_root)
             ) else key
             table.add_row("[x]" if key in self.selection else "[ ]", item.kind,
                           _fit(display, self.size.width - 49),
@@ -263,10 +265,14 @@ class SysPulseApp(App[None]):
             self._dev_summary()
 
     def action_clean(self) -> None:
-        if self.active_tab == "dev" and self.selection and not self.cleaning:
-            self.cleaning = True
-            paths = tuple(item.path for key, item in self.dev_items.items() if key in self.selection)
-            self._plan_cleanup(paths)
+        if self.active_tab != "dev" or self.cleaning:
+            return
+        if not self.selection:
+            self._set_status("dev", "Select an artifact with Space or select stale artifacts with a.")
+            return
+        self.cleaning = True
+        paths = tuple(item.path for key, item in self.dev_items.items() if key in self.selection)
+        self._plan_cleanup(paths)
 
     @work(thread=True)
     def _plan_cleanup(self, paths: tuple[Path, ...]) -> None:
@@ -299,7 +305,7 @@ class SysPulseApp(App[None]):
     @work(thread=True)
     def _trash(self, plan: CleanupResult) -> None:
         try:
-            result = cleanup((item.path for item in plan.items), confirmed=True, permanent=False)
+            result = apply_cleanup(plan, confirmed=True, permanent=False)
         except (OSError, ValueError, RuntimeError) as error:
             self.call_from_thread(self._finish_trash, str(error), True)
         else:
@@ -312,6 +318,7 @@ class SysPulseApp(App[None]):
         self._start_dev_scan()
 
     def _start_disk_scan(self) -> None:
+        self.disk_started = True
         self._table("disk").clear()
         self.disk_items.clear()
         title = "Temp & Giant Files" if self.quick_bloat else str(self.disk_path)

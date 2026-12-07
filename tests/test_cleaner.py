@@ -65,3 +65,19 @@ def test_system_path_is_never_deletable(tmp_path, monkeypatch):
     assert not scan_directory(windows)[0].deletable
     with pytest.raises(ValueError, match="Protected cleanup path"):
         cleaner.cleanup([target], dry_run=True)
+
+
+def test_confirmed_plan_rejects_a_replaced_target(tmp_path, monkeypatch):
+    target = tmp_path / "dev.log"
+    target.write_bytes(b"old")
+    plan = cleaner.cleanup([target], dry_run=True)
+    target.rename(tmp_path / "original.log")
+    target.write_bytes(b"new")
+    trash = Mock()
+    monkeypatch.setattr(cleaner, "send2trash", trash)
+
+    with pytest.raises(ValueError, match="target changed"):
+        cleaner.apply_cleanup(plan, confirmed=True)
+
+    trash.assert_not_called()
+    assert target.read_bytes() == b"new"
