@@ -152,9 +152,10 @@ class SysPulseApp(App[None]):
         Binding("r", "rescan"), Binding("q", "quit"),
     ]
 
-    def __init__(self, paths: list[Path] | None = None, *, include_global_caches: bool = True,
+    def __init__(self, paths: list[Path] | None = None, *, include_downloads: bool = False, include_global_caches: bool = True,
                  whitelist_path: Path | None = None) -> None:
         super().__init__()
+        self.include_downloads = include_downloads
         self.paths = paths
         self.include_global_caches = include_global_caches
         self.whitelist_path = whitelist_path
@@ -433,7 +434,7 @@ class SysPulseApp(App[None]):
                 roots, _ = discover_sweep(True, cancelled)
                 items.extend(DiskItem(root.path.name, root.path, root.category, root.size_bytes) for root in roots)
                 existing = {item.path for item in items}
-                for candidate in download_candidates(Path.home() / "Downloads", cancelled):
+                for candidate in (download_candidates(Path.home() / "Downloads", cancelled) if self.include_downloads else []):
                     if candidate.path not in existing:
                         kind = "Duplicate" if candidate.keeper else "Old installer / archive"
                         items.append(DiskItem(candidate.path.name, candidate.path, kind, candidate.size))

@@ -66,9 +66,10 @@ def scan_directory(path: Path, *, workers: int = 8, cancelled=never_cancelled) -
 
 def scan_quick_bloat(
     *, logs_under: list[Path] | None = None, downloads: Path | None = None,
-    temp_dir: Path | None = None, cancelled=never_cancelled,
+    temp_dir: Path | None = None, include_downloads: bool = False, cancelled=never_cancelled,
 ) -> list[DiskItem]:
     """Find old temp entries and installers, and logs over 50 MB."""
+    include_downloads = include_downloads or downloads is not None
     downloads = (downloads if downloads is not None else Path.home() / "Downloads").expanduser().absolute()
     if temp_dir is None:
         if os.name == "nt":
@@ -80,9 +81,11 @@ def scan_quick_bloat(
     cutoff = time.time() - 14 * 86400
     candidates: dict[Path, DiskItem] = {}
     seen: set[tuple[Path, str]] = set()
-    pending = [(temp_dir, "temp"), (downloads, "installer")]
+    pending = [(temp_dir, "temp")]
+    if include_downloads:
+        pending.append((downloads, "installer"))
     pending.extend((root.expanduser().absolute(), "log")
-                   for root in (logs_under if logs_under is not None else [downloads]))
+                   for root in (logs_under if logs_under is not None else ([downloads] if include_downloads else [])))
     roots = set(pending)
     protected = {path for directory, _ in roots for path in protected_roots(directory.anchor)}
     while pending and not cancelled():

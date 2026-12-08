@@ -2,6 +2,7 @@
 
 import os
 import subprocess
+import shutil
 import sys
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -17,7 +18,7 @@ from syspulse.scanners.disk_hog import download_candidates, trash_download
 
 from syspulse.cache_cleanup import CacheTarget, discover_caches, remove_cache
 from syspulse.dev_cleanup import DevTarget, discover_dev, remove_dev
-from syspulse.docker_cleanup import BUILD_CACHE, DockerTarget, discover_docker, remove_docker, remove_docker_cache
+from syspulse.docker_cleanup import BUILD_CACHE, DockerTarget, discover_docker, remove_docker, desktop_disk
 from syspulse.windows_memory import configure_memory, memory_policy
 
 Target = CacheTarget | DevTarget | DockerTarget
@@ -73,8 +74,9 @@ def _on_windows() -> bool:
 
 def optimize(
     paths: list[Path] | None, *, dry_run: bool, global_caches: bool = True,
-    tune_memory: bool = True, extended: bool = False, empty_trash: bool = False,
-    confirmed: bool = False, overview: bool = False,
+    tune_memory: bool = True, extended: bool = True, empty_trash: bool = False,
+    confirmed: bool = False, overview: bool = False, include_downloads: bool = False,
+    stale_days: int = 3, all_images: bool = False,
 ) -> int:
     console = Console()
     errors = Console(stderr=True)
@@ -87,11 +89,11 @@ def optimize(
     with ThreadPoolExecutor(max_workers=5) as pool:
         scans = {"Projects": pool.submit(discover_dev, paths)}
         if paths is None and global_caches:
-            scans["Caches and Temp"] = pool.submit(discover_caches)
+            scans["Caches and Temp"] = pool.submit(discover_caches, stale_days)
         if paths is None:
-            scans["Docker"] = pool.submit(discover_docker)
-        sweep = pool.submit(discover_sweep, extended) if paths is None and global_caches else None
-        review = pool.submit(download_candidates, directory) if paths is None else None
+            scans["Docker"] = pool.submit(discover_docker, all_images)
+        sweep = pool.submit(discover_sweep, extended, stale_days=stale_days) if paths is None and global_caches else None
+        review = pool.submit(download_candidates, directory) if include_downloads and paths is None else None
         for name, future in scans.items():
             try:
                 items, messages = future.result()
@@ -113,10 +115,10 @@ def optimize(
             except _ERRORS as error:
                 failures += 1
                 notes.append(f"Downloads inspection incomplete · {error}")
-    totals = Counter(dict.fromkeys(("Dev Artifacts", PACKAGE, BROWSER, SYSTEM, GPU, "Docker", "Duplicates",
-                                    "Old installers / archives"), 0))
+    totals = Counter(dict.fromkeys(("Dev Artifacts", PACKAGE, BROWSER, SYSTEM, GPU, "Docker Images & Build Cache", "Docker containers, volumes & networks"), 0))
     for item in targets:
-        category = ("Docker" if isinstance(item, DockerTarget) else "Dev Artifacts" if isinstance(item, DevTarget)
+        category = (("Docker Images & Build Cache" if item.kind in (BUILD_CACHE, "Docker images")
+                     else "Docker containers, volumes & networks") if isinstance(item, DockerTarget) else "Dev Artifacts" if isinstance(item, DevTarget)
                     else SYSTEM if item.kind == "Temporary files" else PACKAGE)
         totals[category] += item.size_bytes or 0
     for root in roots:
@@ -148,6 +150,13 @@ def optimize(
     for item in downloads:
         reason = f"duplicate, keeping {item.keeper}" if item.keeper else "old installer / archive"
         console.print(Text(f"Review · {_literal(item.path)} · {_literal(reason)} · {decimal(item.size)}"))
+    if paths is None and (disk := desktop_disk()):
+        path, size = disk
+        console.print(Text(f"Docker Desktop virtual disk: {path} · {size:,} bytes (file length)"))
+        console.print(Text(f"Optional compaction: quit Docker Desktop and save work in WSL. In elevated PowerShell, run wsl --shutdown, then Optimize-VHD -Mode Full -Path '{path}' (Hyper-V module required)."))
+    for target in targets:
+        if isinstance(target, DockerTarget):
+            console.print(Text(f"Docker prune scope: {target.label}"))
     if empty_trash:
         console.print("Requested: permanently empty the current user's Recycle Bin.")
     for note in dict.fromkeys(notes):
@@ -178,11 +187,13 @@ def optimize(
         console.print("Dry run complete.")
         return int(failures > 0)
 
+    volume = Path(os.environ.get("SystemDrive", "C:") + "/") if os.name == "nt" else Path("/")
+    free_before = shutil.disk_usage(volume).free
     completed: list[Target] = []
     swept_bytes = swept_skipped = 0
     for root in roots:
         try:
-            removed, skipped = evict_sweep(root)
+            removed, skipped = evict_sweep(root, stale_days)
             swept_bytes += removed
             swept_skipped += skipped
             console.print(Text(f"{root.path} · {decimal(removed)} deleted · {skipped} skipped"))
@@ -205,7 +216,6 @@ def optimize(
             except _ERRORS as error:
                 failures += 1
                 errors.print(Text(str(error)))
-    build_cache = []
     for target in targets:
         try:
             if isinstance(target, DevTarget):
@@ -215,30 +225,23 @@ def optimize(
                     continue
                 remove_dev(target)
             elif isinstance(target, CacheTarget):
-                remove_cache(target)
-            elif target.kind == BUILD_CACHE:
-                build_cache.append(target)
-                continue
+                remove_cache(target, stale_days)
             else:
-                remove_docker(target)
+                result = remove_docker(target)
+                if result:
+                    console.print(Text(f"{target.kind} · {result}"))
             completed.append(target)
         except _ERRORS as error:
             failures += 1
             errors.print(Text(f"Skipped {_literal(target.label)} · {_literal(error)}"))
-    for start in range(0, len(build_cache), 64):
-        batch = build_cache[start:start + 64]
-        try:
-            removed = remove_docker_cache(batch)
-            completed.extend(removed)
-            if len(removed) != len(batch):
-                errors.print("Docker retained cache entries whose eligibility changed.")
-        except _ERRORS as error:
-            failures += 1
-            errors.print(Text(f"Docker build cache · {_literal(error)}"))
     console.print(Text(f"Completed {len(completed):,} of {len(targets):,} cleanup operations · "
                        f"{failures:,} errors"))
     if roots:
         console.print(f"Swept cache files · {swept_bytes:,} bytes deleted · {swept_skipped:,} files skipped")
-    if completed or not roots:
-        _describe(completed, console, preview=False)
+    file_targets = [target for target in completed if not isinstance(target, DockerTarget)]
+    if file_targets or not (roots or completed):
+        _describe(file_targets, console, preview=False)
+    free_after = shutil.disk_usage(volume).free
+    console.print(Text(f"{volume} free before: {free_before:,} bytes · after: {free_after:,} bytes"))
+    console.print(Text(f"Measured free-space change: {(free_after-free_before)/1e9:+.3f} GB ({free_after-free_before:+,} bytes)"))
     return int(failures > 0)

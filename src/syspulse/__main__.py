@@ -60,14 +60,18 @@ def main() -> None:
     )
     parser.add_argument("scan", nargs="?",
                         choices=("scan", "dev-junk", "disk", "quick-bloat", "processes", "clean", "optimize"))
-    parser.add_argument("--bazooka", "--all", action="store_true", help="Include browser, GPU and Windows system caches.")
+    parser.add_argument("--bazooka", "--all", "--force", action="store_true", help="Use zero-day cache age and prune all unused Docker images.")
     parser.add_argument("--empty-trash", action="store_true", help="Permanently empty the existing Windows Recycle Bin.")
     parser.add_argument("--yes", action="store_true", help="Confirm cache cleanup. Downloads require separate approval.")
     parser.add_argument("--path", type=Path, action="append", help="Directory to scan. Repeat for more roots.")
     parser.add_argument("--no-global-caches", action="store_true", help="Skip global package caches and Temp cleanup.")
     parser.add_argument("--dry-run", action="store_true", help="Preview clean or optimize without applying changes.")
     parser.add_argument("--python-only", action="store_true", help="Limit clean to verified stale Python bytecode.")
+    parser.add_argument("--stale-days", type=int, default=3, help="Minimum cache age in days (default 3).")
+    parser.add_argument("--include-downloads", action="store_true", help="Review duplicates and old installers in Downloads.")
     args = parser.parse_args()
+    if args.stale_days < 0:
+        parser.error("--stale-days must be nonnegative")
     if args.python_only and args.scan != "clean":
         parser.error("--python-only requires clean")
     if (args.bazooka or args.empty_trash or args.yes) and args.scan not in ("scan", "clean", "optimize"):
@@ -87,7 +91,8 @@ def main() -> None:
 
             status = optimize(args.path, dry_run=args.dry_run or args.scan == "scan",
                               global_caches=not args.no_global_caches, tune_memory=args.scan == "optimize",
-                              extended=args.bazooka or args.scan == "scan", empty_trash=args.empty_trash,
+                              extended=True, include_downloads=args.include_downloads,
+                              stale_days=0 if args.bazooka else args.stale_days, all_images=args.bazooka, empty_trash=args.empty_trash,
                               confirmed=args.yes, overview=args.scan == "scan")
         if status:
             raise SystemExit(1)
@@ -95,7 +100,7 @@ def main() -> None:
     if args.scan is None:
         from syspulse.app import SysPulseApp
 
-        SysPulseApp(args.path, include_global_caches=not args.no_global_caches).run()
+        SysPulseApp(args.path, include_downloads=args.include_downloads, include_global_caches=not args.no_global_caches).run()
         return
     table = Table()
     if args.scan == "processes":
@@ -128,7 +133,7 @@ def main() -> None:
             if args.scan == "dev-junk":
                 items = scan_dev_junk(args.path, include_global_caches=not args.no_global_caches)
             elif args.scan == "quick-bloat":
-                items = scan_quick_bloat(logs_under=args.path)
+                items = scan_quick_bloat(logs_under=args.path, include_downloads=args.include_downloads)
             else:
                 if args.path and len(args.path) != 1:
                     parser.error("disk accepts one --path")

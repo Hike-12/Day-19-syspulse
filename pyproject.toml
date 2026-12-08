@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Safe PC and developer environment inspection and cleanup"
 requires-python = ">=3.11"
 dependencies = [
-    "textual", "rich", "psutil",
+    "textual", "rich", "psutil", "docker>=7",
     "send2trash[nativelib]>=2.1.0; sys_platform == 'win32'",
     "send2trash; sys_platform != 'win32'",
 ]
