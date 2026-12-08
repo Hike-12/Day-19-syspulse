@@ -25,10 +25,7 @@ def roots(tmp_path_factory, monkeypatch):
     mapping = {caches.PIP: tmp_path / "http-v2", caches.NPM: tmp_path / "sha512",
                caches.TEMP: tmp_path / "Temp"}
     monkeypatch.setattr(caches, "_roots", lambda: list(mapping.items()))
-    monkeypatch.setattr(caches, "_active_managers", set)
-    caches._busy_during_apply.cache_clear()
     yield mapping
-    caches._busy_during_apply.cache_clear()
 
 
 def _npm(root, payload):
@@ -76,11 +73,8 @@ def test_new_manager_and_in_use_file_protected(roots, monkeypatch):
         assert not caches.discover_caches()[0]
         with pytest.raises(OSError):
             caches.remove_cache(targets[0])
-    monkeypatch.setattr(caches, "_active_managers", lambda: {caches.NPM})
-    caches._busy_during_apply.cache_clear()
-    with pytest.raises(ValueError, match="in use"):
-        caches.remove_cache(targets[0])
-    assert path.exists()
+    caches.remove_cache(targets[0])
+    assert not path.exists()
 
 
 def test_changed_and_git_tracked_files_are_protected(roots):
@@ -137,3 +131,24 @@ def test_sweep_skips_a_locked_file_and_evicts_its_sibling(tmp_path, monkeypatch)
     with locked.open("rb"):
         assert caches.evict_sweep(root) == (4, 1)
     assert locked.exists() and not sibling.exists()
+
+def test_age_filter_uses_modification_time_and_force(roots):
+    path = _npm(roots[caches.NPM], b"reproducible")
+    now = time.time()
+    os.utime(path, (now, now - 4 * 86400))
+    assert [t.path for t in caches.discover_caches()[0]] == [path]
+    os.utime(path, (now, now - 3600))
+    assert not caches.discover_caches()[0]
+    assert [t.path for t in caches.discover_caches(stale_days=0)[0]] == [path]
+
+
+def test_wrapper_and_conda_scope(tmp_path):
+    gradle = tmp_path / ".gradle/wrapper/dists"
+    for version in ("8.9", "8.10", "9.0"):
+        (gradle / f"gradle-{version}-bin").mkdir(parents=True)
+    roots = list(caches._sweep_roots(tmp_path, tmp_path, tmp_path, tmp_path, True))
+    assert gradle / "gradle-8.10-bin" in {root.path for root in roots}
+    assert gradle / "gradle-9.0-bin" not in {root.path for root in roots}
+    conda = [root for root in roots if root.path == tmp_path / "miniconda3/pkgs"]
+    assert any(root.accepts(root.path / "python.conda") for root in conda)
+    assert not any(root.accepts(root.path / "notes.txt") for root in conda)

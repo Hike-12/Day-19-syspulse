@@ -11,12 +11,11 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 
-import psutil
 from send2trash import send2trash
 
 from syspulse.cleaner import _check_version_control
 from syspulse.filesystem import is_reparse, never_cancelled, scan_entries
-from syspulse.scanners.dev_junk import STALE_DAYS
+DEFAULT_CACHE_DAYS = 3
 
 
 PIP = "pip HTTP cache"
@@ -105,50 +104,11 @@ def _recognized(kind: str, parts: tuple[str, ...]) -> bool:
 
 def _stale_regular(info: os.stat_result, cutoff: float) -> bool:
     return (stat.S_ISREG(info.st_mode) and not is_reparse(info) and info.st_mtime < cutoff
-            and info.st_atime < cutoff and info.st_size > 0)
+            and info.st_size > 0)
 
 
 def _identity(info: os.stat_result) -> tuple[int, int, int, int]:
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
-
-
-def _active_managers() -> set[str]:
-    active = set()
-    for proc in psutil.process_iter(["name"]):
-        name = (proc.info["name"] or "").lower().removesuffix(".exe")
-        if re.fullmatch(r"pip(?:\d+(?:\.\d+)*)?", name):
-            active.add(PIP)
-        if name in {"npm", "pnpm", "yarn", "bun"}:
-            active.add(NPM)
-        if name not in {"python", "pythonw", "node"} or proc.pid == os.getpid():
-            continue
-        try:
-            args = [arg.casefold().replace("\\", "/") for arg in proc.cmdline()]
-        except psutil.NoSuchProcess:
-            continue
-        except (psutil.AccessDenied, OSError):
-            # An unreadable candidate may be installing from the current user's cache.
-            active.add(NPM if name == "node" else PIP)
-            continue
-        if name == "node" and any(arg.rsplit("/", 1)[-1] in
-                                  {"npm-cli.js", "npx-cli.js", "yarn.js", "pnpm.cjs"} for arg in args):
-            active.add(NPM)
-        if name.startswith("python") and ("pip" in args or any(arg.endswith("/pip.exe") for arg in args)):
-            active.add(PIP)
-    return active
-
-
-@lru_cache(maxsize=1)
-def _busy_during_apply(second: int) -> set[str]:
-    # One process census per second across a batch; each file is also opened
-    # without sharing immediately before eviction.
-    return _active_managers()
-
-
-def _require_inactive(target: CacheTarget) -> None:
-    manager = PIP if target.kind == TEMP and target.path.parent != target.root else target.kind
-    if manager != TEMP and manager in _busy_during_apply(int(time.monotonic())):
-        raise ValueError(f"{manager} is in use")
 
 
 @contextmanager
@@ -217,16 +177,13 @@ def _inspect(kind: str, root: Path, path: Path, cutoff: float) -> CacheTarget:
     return CacheTarget(kind, root, path, info.st_size, _identity(info))
 
 
-def discover_caches() -> tuple[list[CacheTarget], list[str]]:
+def discover_caches(stale_days=DEFAULT_CACHE_DAYS) -> tuple[list[CacheTarget], list[str]]:
     if os.name != "nt":
         return [], ["Windows application cache and Temp cleanup is available on Windows."]
-    active = _active_managers()
-    notes = [f"{kind} skipped while its package manager may be active." for kind in sorted(active)]
+    notes = []
     results = []
-    cutoff = time.time() - STALE_DAYS * 86400
+    cutoff = time.time() - stale_days * 86400
     for kind, root in _roots():
-        if kind in active:
-            continue
         targets = []
         try:
             if not _safe_root(root):
@@ -238,8 +195,7 @@ def discover_caches() -> tuple[list[CacheTarget], list[str]]:
                     if is_reparse(info):
                         continue
                     if stat.S_ISDIR(info.st_mode) and _directory_part(kind, entry.name, depth):
-                        if kind != TEMP or PIP not in active:
-                            pending.append((Path(entry.path), depth + 1))
+                        pending.append((Path(entry.path), depth + 1))
                     elif _stale_regular(info, cutoff):
                         try:
                             target = _inspect(kind, root, Path(entry.path), cutoff)
@@ -256,11 +212,10 @@ def discover_caches() -> tuple[list[CacheTarget], list[str]]:
     return results, notes
 
 
-def remove_cache(target: CacheTarget) -> None:
+def remove_cache(target: CacheTarget, stale_days=DEFAULT_CACHE_DAYS) -> None:
     if (target.kind, target.root) not in _roots() or not _safe_root(target.root):
         raise ValueError("Cache root changed")
-    _require_inactive(target)
-    cutoff = time.time() - STALE_DAYS * 86400
+    cutoff = time.time() - stale_days * 86400
     for parent in target.path.relative_to(target.root).parents:
         if is_reparse((target.root / parent).lstat()):
             raise ValueError("Cache path crosses a reparse point")
@@ -283,15 +238,14 @@ def remove_cache(target: CacheTarget) -> None:
             expected = "".join(target.path.relative_to(target.root).parts)
             if hashlib.file_digest(stream, "sha512").hexdigest() != expected:
                 raise ValueError(f"npm cache integrity mismatch: {target.path}")
-        _require_inactive(target)
         handle = msvcrt.get_osfhandle(stream.fileno())
         win32file.SetFileInformationByHandle(handle, win32file.FileDispositionInfo, True)
 
 # Sweep roots are derived from Windows known folders. Only children of these
 # cache directories may be evicted; browser profile roots are never targets.
 PACKAGE = "Package & Android Caches"
-BROWSER = "Browser & VS Code Caches"
-SYSTEM = "Windows Temp & Dumps"
+BROWSER = "Browser & App Caches"
+SYSTEM = "Windows Temp & Updates"
 GPU = "GPU Shader Caches"
 _PRIVATE = {"cookies", "login data", "bookmarks", "history", "network", ".git"}
 
@@ -314,12 +268,27 @@ class SweepRoot:
         parts = path.relative_to(self.path).parts
         if any(part.casefold() in _PRIVATE for part in parts) or not path.match(self.pattern):
             return False
+        if self.path.parts[-2:] == (".nuget", "packages") and len(parts) < 3:
+            return False
+        if self.pattern in ("*.conda", "*.tar.bz2", "thumbcache_*.db") and len(parts) != 1:
+            return False
         if self.path.parts[-2:] == ("huggingface", "hub"):
             return (len(parts) == 3 and parts[1] == "blobs"
                     and re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", parts[2]) is not None)
         if self.path.parts[-2:] == ("hub", "checkpoints"):
             return re.search(r"-[a-f0-9]{8,64}\.(pth|pt|bin)$", path.name) is not None
         return True
+
+    def install_marker(self, path: Path) -> Path | None:
+        """Package managers must see an incomplete install if a file is locked."""
+        parts = path.relative_to(self.path).parts
+        if self.path.parts[-2:] == (".nuget", "packages") and len(parts) >= 3:
+            return self.path / parts[0] / parts[1] / ".nupkg.metadata"
+        if self.path.parent.parts[-2:] == ("wrapper", "dists"):
+            return self.path / parts[0] / (self.path.name + ".zip.ok")
+        if self.path.name == "ms-playwright":
+            return self.path / parts[0] / "INSTALLATION_COMPLETE"
+        return None
 
 
 def _sweep_roots(local, roaming, home, windows, extended):
@@ -336,6 +305,24 @@ def _sweep_roots(local, roaming, home, windows, extended):
         (local / "ms-playwright", ("node", "python", "chrome", "firefox")),
     ):
         yield SweepRoot(directory, PACKAGE, owners)
+    # Keep the newest installed Gradle release for each distribution type.
+    wrappers = {}
+    for entry, info in scan_entries(home / ".gradle/wrapper/dists", directories_only=True):
+        match = re.fullmatch(r"gradle-(\d+(?:\.\d+)*)-(bin|all)", entry.name)
+        if match and not is_reparse(info):
+            version = tuple(map(int, match[1].split(".")))
+            wrappers.setdefault(match[2], []).append((version, Path(entry.path)))
+    for releases in wrappers.values():
+        for _, directory in sorted(releases)[:-1]:
+            yield SweepRoot(directory, PACKAGE)
+    for directory, pattern in (
+        (home / ".nuget/packages", "*"),
+        (home / ".cargo/registry/cache", "*.crate"), (home / "go/pkg/mod/cache/download", "*.zip"),
+    ):
+        yield SweepRoot(directory, PACKAGE, pattern=pattern)
+    for prefix in (home / "anaconda3/pkgs", home / "miniconda3/pkgs", local / "conda/conda/pkgs"):
+        for pattern in ("*.conda", "*.tar.bz2"):
+            yield SweepRoot(prefix, PACKAGE, pattern=pattern)
     if not extended:
         return
     for vendor, owner in (("Google/Chrome", "chrome"), ("Microsoft/Edge", "msedge"),
@@ -352,6 +339,9 @@ def _sweep_roots(local, roaming, home, windows, extended):
             yield SweepRoot(roaming / app / cache, BROWSER, (app.lower(),))
     for cache in ("NVIDIA/DXCache", "NVIDIA/GLCache", "AMD/DxCache", "D3DSCache"):
         yield SweepRoot(local / cache, GPU)
+    yield SweepRoot(local / "Microsoft/Windows/Explorer", SYSTEM, pattern="thumbcache_*.db")
+    yield SweepRoot(windows / "ServiceProfiles/NetworkService/AppData/Local/Microsoft/Windows/DeliveryOptimization/Cache", SYSTEM)
+    yield SweepRoot(windows.parent / "ProgramData/Microsoft/Windows/DeliveryOptimization/Cache", SYSTEM)
     yield SweepRoot(local / "CrashDumps", SYSTEM, pattern="*.dmp")
     yield SweepRoot(windows / "Minidump", SYSTEM, pattern="*.dmp")
     yield SweepRoot(windows / "SoftwareDistribution/Download", SYSTEM, ("wuauserv", "bits", "dosvc"))
@@ -393,11 +383,11 @@ def _playwright_versions(root: Path, cutoff: float) -> list[Path]:
     return versions
 
 
-def discover_sweep(extended=False, cancelled=never_cancelled):
+def discover_sweep(extended=False, cancelled=never_cancelled, stale_days=DEFAULT_CACHE_DAYS):
     if os.name != "nt":
         return [], []
     from win32com.shell import shell
-    cutoff = time.time() - STALE_DAYS * 86400
+    cutoff = time.time() - stale_days * 86400
     results, notes = [], []
     for root in _windows_roots(extended):
         if cancelled():
@@ -420,8 +410,8 @@ def discover_sweep(extended=False, cancelled=never_cancelled):
                         continue
                     if stat.S_ISDIR(info.st_mode):
                         pending.append(path)
-                    elif (stat.S_ISREG(info.st_mode) and info.st_size
-                          and (root.path.name != "ms-playwright" or info.st_mtime < cutoff)
+                    elif (stat.S_ISREG(info.st_mode)
+                          and info.st_mtime <= cutoff
                           and root.accepts(path)):
                         root.files.append((path, info.st_size, info.st_mtime_ns))
             except PermissionError:
@@ -435,7 +425,7 @@ def discover_sweep(extended=False, cancelled=never_cancelled):
     return results, notes
 
 
-def evict_sweep(root):
+def evict_sweep(root, stale_days=DEFAULT_CACHE_DAYS):
     """Return actual logical bytes evicted and files skipped."""
     import msvcrt
     import win32file
@@ -445,23 +435,30 @@ def evict_sweep(root):
         raise ValueError("Unrecognized cache root")
     if not _safe_root(root.path):
         return 0, len(root.files)
-    active = {(p.info["name"] or "").casefold().removesuffix(".exe") for p in psutil.process_iter(["name"])
-              if p.pid != os.getpid()}
-    if active.intersection(root.owners):
-        return 0, len(root.files)
     if "wuauserv" in root.owners:
+        import psutil
         for service in root.owners:
             if psutil.win_service_get(service).status() != "stopped":
                 return 0, len(root.files)
     removed = skipped = 0
-    versions = (_playwright_versions(root.path, time.time() - STALE_DAYS * 86400)
+    versions = (_playwright_versions(root.path, time.time() - stale_days * 86400)
                 if root.path.name == "ms-playwright" else None)
-    for path, size, modified in root.files:
+    # Clear installation markers first. If one is locked or newer than the
+    # plan, leave that package intact so its manager never trusts a partial install.
+    files = sorted(root.files, key=lambda file: root.install_marker(file[0]) != file[0])
+    open_packages = set()
+    for path, size, modified in files:
         try:
             if (not root.accepts(path) or path.resolve(strict=True) != path
                     or (versions is not None and not any(path.is_relative_to(v) for v in versions))):
                 skipped += 1
                 continue
+            marker = root.install_marker(path)
+            if marker and marker != path and marker not in open_packages:
+                if os.path.lexists(marker):
+                    skipped += 1
+                    continue
+                open_packages.add(marker)
             with _exclusive_file(path, deleting=True) as stream:
                 info = os.fstat(stream.fileno())
                 if (not stat.S_ISREG(info.st_mode) or is_reparse(info) or info.st_nlink != 1
